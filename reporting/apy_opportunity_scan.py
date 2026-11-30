@@ -31,10 +31,24 @@ right now) to answer that from a few angles:
     a competing offer ready, or watching that borrower via
     ../monitoring/wallet_tx_watch.py / borrow_offer_watch.py for when/if a
     fresh borrow request appears.
+  - Lender OPEN PNL leaderboard: every lender ranked by unrealized ("open")
+    PNL in $ across their active loans — distinct from pnl_leaderboard.py's
+    all-time REALIZED PNL (repaid/defaulted/rolled-over only). Same formula
+    portfolio_health.py uses per-wallet: committed interest owed on the
+    loan's full term, net of the platform's repay fee (interest isn't
+    prorated by elapsed time here — the borrower owes it in full regardless
+    of when they repay), minus today's mark-to-market underwater loss (live
+    collateral value short of principal, zero for healthy positions). This
+    is the one section that needs live prices (Jupiter, DexScreener
+    fallback) for every collateral/principal mint across ALL active loans
+    platform-wide — the only reason this script ever costs more than the
+    single /loans/status/active fetch.
 
-All dollar figures come from each loan's own metadata.startPrincipalAmountUsd
-(priced by the platform at origination) — no live price-fetching needed, so
-this only ever costs the one /loans/status/active fetch (paginated).
+All other dollar figures come from each loan's own
+metadata.startPrincipalAmountUsd (priced by the platform at origination) —
+no live price-fetching needed for those, so every section except the open
+PNL leaderboard costs nothing beyond the one /loans/status/active fetch
+(paginated).
 
 Usage:
   python apy_opportunity_scan.py
@@ -69,6 +83,15 @@ PAGE_SIZE = 100
 
 JUPITER_TOKEN_SEARCH_API = "https://api.jup.ag/tokens/v2/search"
 JUPITER_SEARCH_BATCH_SIZE = 50  # keep query strings reasonably sized
+
+JUPITER_PRICE_API = "https://api.jup.ag/price/v3"
+JUPITER_API_KEY = os.getenv("JUPITER_API_KEY", "")
+DEXSCREENER_API = "https://api.dexscreener.com/latest/dex/tokens"
+PRICE_BATCH_SIZE = 50  # same batching soon_to_expire.py uses for a platform-wide active-loan mint set
+
+USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+USDC_DECIMALS = 6
+INTEREST_REPAY_FEE_RATE = 0.10  # platform fee taken from interest at repayment — same figure portfolio_health.py uses
 
 KNOWN_SYMBOLS = _common.KNOWN_SYMBOLS
 # Populated once per run by resolve_collateral_symbols() below — mints not in
@@ -134,6 +157,68 @@ def resolve_collateral_symbols(active: list[dict]) -> None:
             log.warning("Jupiter token symbol lookup failed for a batch: %s", exc)
 
 
+def fetch_current_prices(mints: list[str]) -> tuple[dict[str, float], dict[str, int]]:
+    """({mint: usd_price_per_whole_token}, {mint: decimals}) for every mint in
+    `mints` — Jupiter batch price lookups first (chunked, same batching
+    soon_to_expire.py uses), DexScreener per-mint fallback for anything
+    Jupiter doesn't cover. Only used for the open PNL leaderboard's
+    mark-to-market underwater-loss figure; every other section in this
+    script prices loans off their own origination-time metadata instead."""
+    mints = [m for m in dict.fromkeys(mints) if m]  # de-dupe, preserve order
+    if not mints:
+        return {}, {}
+
+    prices: dict[str, float] = {}
+    decimals: dict[str, int] = {}
+    headers = {"x-api-key": JUPITER_API_KEY} if JUPITER_API_KEY else {}
+    for i in range(0, len(mints), PRICE_BATCH_SIZE):
+        chunk = mints[i : i + PRICE_BATCH_SIZE]
+        try:
+            resp = SESSION.get(JUPITER_PRICE_API, params={"ids": ",".join(chunk)}, headers=headers, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+            prices.update({m: float(info["usdPrice"]) for m, info in data.items() if info.get("usdPrice")})
+            decimals.update({m: int(info["decimals"]) for m, info in data.items() if info.get("decimals") is not None})
+        except Exception as exc:
+            log.warning("Jupiter price batch %d failed: %s", i // PRICE_BATCH_SIZE, exc)
+
+    for mint in mints:
+        if mint in prices:
+            continue
+        try:
+            resp = SESSION.get(f"{DEXSCREENER_API}/{mint}", timeout=10)
+            if not resp.ok:
+                continue
+            pairs = [p for p in (resp.json().get("pairs") or []) if p.get("chainId") == "solana" and p.get("priceUsd")]
+            if not pairs:
+                continue
+            pairs.sort(key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0), reverse=True)
+            prices[mint] = float(pairs[0]["priceUsd"])
+        except Exception:
+            continue
+
+    return prices, decimals
+
+
+def _live_usd_values(
+    principal_mint: str | None, collateral_mint: str | None, principal_raw: int, collateral_raw: int,
+    prices: dict[str, float], decimals: dict[str, int],
+) -> tuple[float | None, float | None]:
+    """(principal_usd, collateral_usd) at CURRENT market prices — same logic
+    portfolio_health.py's compute_live_ltv uses, minus the ltv ratio this
+    script has no use for. None for either side with a missing price/decimals
+    figure (NFT collateral, or a long-tail token neither Jupiter nor
+    DexScreener has a live price for)."""
+    p_price = 1.0 if principal_mint == USDC_MINT else prices.get(principal_mint or "")
+    c_price = prices.get(collateral_mint or "")
+    p_decimals = USDC_DECIMALS if principal_mint == USDC_MINT else decimals.get(principal_mint or "")
+    c_decimals = decimals.get(collateral_mint or "")
+
+    principal_usd = (principal_raw / 10 ** p_decimals) * p_price if p_price is not None and p_decimals is not None else None
+    collateral_usd = (collateral_raw / 10 ** c_decimals) * c_price if c_price is not None and c_decimals is not None else None
+    return principal_usd, collateral_usd
+
+
 def _start_usd(l: dict) -> float:
     return (l.get("metadata") or {}).get("startPrincipalAmountUsd") or 0.0
 
@@ -194,6 +279,94 @@ def build_lender_leaderboard(active: list[dict], wallets: set[str]) -> tuple[lis
         stats = _weighted_apy_stats(loans)
         rows.append({"lender": lender, **stats})
     rows.sort(key=lambda r: (r["avg_apy_bps"] is None, -(r["avg_apy_bps"] or 0)))
+
+    rank_by_lender = {r["lender"]: i + 1 for i, r in enumerate(rows)}
+    return rows, rank_by_lender
+
+
+def _open_pnl_for_loan(l: dict, prices: dict[str, float], decimals: dict[str, int]) -> dict:
+    """Unrealized PNL for one still-active loan — same formula
+    portfolio_health.py's build_active_loan_rows uses per-wallet, applied
+    here platform-wide:
+
+      + accrued_interest_usd: the loan's FULL committed interest (not
+        prorated by elapsed time — a borrower owes the whole term's interest
+        regardless of when they repay), net of the platform's flat
+        INTEREST_REPAY_FEE_RATE repay fee. None if principal/interest/
+        start-price data is missing.
+      - underwater_loss_usd: today's mark-to-market shortfall if this loan
+        defaulted right now (live collateral value short of principal), zero
+        for healthy positions. Needs a live collateral price; stays 0 (not
+        None) when a price is missing, same as portfolio_health.py — so a
+        long-tail token with no live price can't silently manufacture a loss,
+        but also can't be confirmed healthy. `priced` flags which case this
+        is so callers can report price coverage honestly.
+    """
+    pmint = l.get("principalMint") or _mint_from_asset(l.get("principal", {}))
+    cmint = l.get("collateralMint") or _mint_from_asset(l.get("collateral", {}))
+    principal_raw = l.get("principalAmount") or 0
+    collateral_raw = l.get("collateralAmount") or 0
+
+    live_principal_usd, live_collateral_usd = _live_usd_values(
+        pmint, cmint, principal_raw, collateral_raw, prices, decimals
+    )
+    start_principal_usd = _start_usd(l)
+    principal_usd = live_principal_usd if live_principal_usd is not None else start_principal_usd
+
+    interest = l.get("interest") or 0
+    accrued_interest_usd = None
+    if principal_raw > 0 and start_principal_usd and interest:
+        gross_interest_usd = (interest / principal_raw) * start_principal_usd
+        accrued_interest_usd = gross_interest_usd * (1 - INTEREST_REPAY_FEE_RATE)
+
+    priced = live_collateral_usd is not None
+    underwater_loss_usd = max(0.0, principal_usd - live_collateral_usd) if priced else 0.0
+
+    return {
+        "accrued_interest_usd": accrued_interest_usd or 0.0,
+        "underwater_loss_usd": underwater_loss_usd,
+        "priced": priced,
+    }
+
+
+def build_open_pnl_leaderboard(
+    active: list[dict], wallets: set[str], prices: dict[str, float], decimals: dict[str, int],
+) -> tuple[list[dict], dict[str, int]]:
+    """Every lender's unrealized ("open") PNL across their active loans,
+    ranked descending — the mark-to-market counterpart to
+    pnl_leaderboard.py's all-time REALIZED PNL leaderboard, which only
+    counts repaid/defaulted/rolled-over loans and never touches anything
+    still active. Same wallet-merge convention as build_lender_leaderboard.
+    Returns (ranked rows, {lender_or_label: rank}) covering every lender,
+    same reasoning as build_lender_leaderboard's rank map."""
+    merge_label = merge_label_for(wallets)
+
+    def remap(lender: str) -> str:
+        return merge_label if wallets and lender in wallets else lender
+
+    by_lender: dict[str, list[dict]] = defaultdict(list)
+    for l in active:
+        lender = l.get("lender")
+        if lender:
+            by_lender[remap(lender)].append(l)
+
+    rows = []
+    for lender, loans in by_lender.items():
+        accrued_total = underwater_total = principal_total = 0.0
+        unpriced_count = 0
+        for l in loans:
+            pnl = _open_pnl_for_loan(l, prices, decimals)
+            accrued_total += pnl["accrued_interest_usd"]
+            underwater_total += pnl["underwater_loss_usd"]
+            principal_total += _start_usd(l)
+            if not pnl["priced"]:
+                unpriced_count += 1
+        rows.append({
+            "lender": lender, "count": len(loans), "principal_usd": principal_total,
+            "accrued_interest_usd": accrued_total, "underwater_loss_usd": underwater_total,
+            "open_pnl_usd": accrued_total - underwater_total, "unpriced_count": unpriced_count,
+        })
+    rows.sort(key=lambda r: -r["open_pnl_usd"])
 
     rank_by_lender = {r["lender"]: i + 1 for i, r in enumerate(rows)}
     return rows, rank_by_lender
@@ -367,6 +540,54 @@ def print_lender_leaderboard(
     log.info("=" * 100)
 
 
+def print_open_pnl_leaderboard(
+    rows: list[dict], rank_by_lender: dict[str, int], merge_label: str | None, top: int,
+) -> None:
+    """Same shape as print_lender_leaderboard: `rows` already carries every
+    lender (no min-principal filter — a small open position can still carry
+    a real unrealized loss worth seeing), `#` is each row's true rank.
+
+    Leads with open PNL $ (the actual mark-to-market dollar figure — NOT an
+    annualized run-rate like the APY leaderboard's "annualized interest $"
+    column) and position size $ (total active principal), since those two
+    numbers are the ones actually being asked for here. The accrued-interest/
+    underwater-loss breakdown that open PNL nets out is still computed in
+    build_open_pnl_leaderboard and available on each row dict, just not
+    printed — a loan's 'unpriced' collateral caveat is folded into the
+    footer instead of its own column."""
+    log.info("")
+    log.info("=" * 86)
+    log.info("LENDER OPEN PNL LEADERBOARD (unrealized, active loans only — actual $ figure, not annualized)")
+    log.info("=" * 86)
+    col = "{:<4}{:<46}{:>16}{:>18}{:>9}"
+    log.info(col.format("#", "lender", "open PNL $", "position size $", "loans"))
+    log.info("-" * 86)
+    shown = rows[:top]
+    for r in shown:
+        rank = rank_by_lender[r["lender"]]
+        tag = "  <-- YOU" if r["lender"] == merge_label else ""
+        log.info(col.format(
+            rank, r["lender"], f"{r['open_pnl_usd']:,.2f}", f"{r['principal_usd']:,.2f}", r["count"],
+        ) + tag)
+
+    if merge_label and merge_label not in {r["lender"] for r in shown}:
+        your_row = next(r for r in rows if r["lender"] == merge_label)
+        rank = rank_by_lender[merge_label]
+        log.info("-" * 86)
+        log.info(col.format(
+            rank, your_row["lender"], f"{your_row['open_pnl_usd']:,.2f}",
+            f"{your_row['principal_usd']:,.2f}", your_row["count"],
+        ) + "  <-- YOU (outside top %d)" % top)
+    log.info("=" * 86)
+    unpriced_lenders = [r for r in shown if r["unpriced_count"]]
+    if unpriced_lenders:
+        log.info(
+            "Note: %d lender(s) above hold loan(s) with no live collateral price available, counted as $0 "
+            "underwater for lack of one — their true open PNL may be lower than shown.",
+            len(unpriced_lenders),
+        )
+
+
 def print_token_breakdown(rows: list[dict], top: int) -> None:
     log.info("")
     log.info("=" * 100)
@@ -465,6 +686,20 @@ def main() -> None:
         if r["principal_usd"] >= args.min_principal or r["lender"] == merge_label
     ]
     print_lender_leaderboard(filtered_leaderboard, rank_by_lender, merge_label, args.top, len(leaderboard_rows), args.min_principal)
+
+    log.info("")
+    log.info("Fetching live prices for the open PNL leaderboard …")
+    all_mints: set[str] = set()
+    for l in active:
+        all_mints.add(l.get("principalMint") or _mint_from_asset(l.get("principal", {})) or "")
+        all_mints.add(l.get("collateralMint") or _mint_from_asset(l.get("collateral", {})) or "")
+    all_mints.discard("")
+    all_mints.discard(USDC_MINT)  # compute_live_ltv-equivalent special-cases USDC at $1, no lookup needed
+    prices, decimals = fetch_current_prices(sorted(all_mints))
+    log.info("  → got live prices for %d/%d unique mint(s)", len(prices), len(all_mints))
+
+    open_pnl_rows, open_pnl_rank_by_lender = build_open_pnl_leaderboard(active, wallet_set, prices, decimals)
+    print_open_pnl_leaderboard(open_pnl_rows, open_pnl_rank_by_lender, merge_label, args.top)
 
     token_rows = build_token_breakdown(active, wallet_set)
     print_token_breakdown(token_rows, args.top)

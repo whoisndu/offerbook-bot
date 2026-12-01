@@ -77,6 +77,10 @@ MACRO_SYMBOLS = [
     ("NQ=F", "Nasdaq fut"),
     ("YM=F", "Dow fut"),
     ("^VIX", "VIX"),
+    ("^VFTW1", "VIX fut"),
+    ("^FVX", "5Y yield"),
+    ("^TNX", "10Y yield"),
+    ("^TYX", "30Y yield"),
     ("GC=F", "Gold fut"),
     ("SI=F", "Silver fut"),
     ("CL=F", "WTI Crude fut"),
@@ -263,6 +267,17 @@ def print_macro_snapshot(rows: list[dict]) -> None:
         else:
             read = "mixed — equity futures and VIX not moving together"
         log.info("  → %s", read)
+
+    # VIX term structure: front-month future (^VFTW1) priced BELOW spot VIX
+    # is backwardation — a stress signature, since spot has spiked faster
+    # than the futures curve. Priced ABOVE spot (the normal state) is
+    # contango — the market expects today's vol level to fade/mean-revert.
+    vix_spot = next((r["price"] for r in known if r["label"] == "VIX"), None)
+    vix_fut = next((r["price"] for r in known if r["label"] == "VIX fut"), None)
+    if vix_spot is not None and vix_fut is not None:
+        spread_pct = (vix_fut - vix_spot) / vix_spot * 100
+        structure = "backwardation (stress signature)" if vix_fut < vix_spot else "contango (normal)" if vix_fut > vix_spot else "flat"
+        log.info("  → VIX term structure: %s — fut %+.2f%% vs spot", structure, spread_pct)
     log.info("")
 
 

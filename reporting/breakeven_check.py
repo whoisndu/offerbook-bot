@@ -28,11 +28,21 @@ concern; a borrowing-side offer/loan has the opposite exposure (you'd be
 the one posting collateral) and isn't what this answers. Only USDC-
 principal positions are supported, matching every other script here.
 
+--token is the one exception to all of the above: a platform-wide,
+loan-by-loan breakeven table for EVERY open active loan backed by a given
+collateral token, regardless of lender — e.g. every USELESS-backed loan on
+the platform right now, not just yours. Each row shows the lender,
+duration, principal, collateral amount, current collateral $ value, and
+breakeven price/cushion, sorted by least cushion first, followed by a
+book-wide summary (blended breakeven = total principal / total collateral,
+plus the single most/least exposed loan).
+
 Read-only: never signs or submits anything.
 
 Usage:
   python breakeven_check.py --offer <pubkey>      # a single offer OR loan pubkey, auto-detected
   python breakeven_check.py --address <wallet>    # every live offer + active loan for this wallet
+  python breakeven_check.py --token USELESS       # platform-wide loan-by-loan breakeven for this collateral
   python breakeven_check.py                       # defaults to every wallet in OFFERBOOK_PORTFOLIO_WALLETS
 """
 from __future__ import annotations
@@ -318,6 +328,37 @@ def fetch_active_loans_for(address: str) -> list[dict]:
     return [l for l in loans if l.get("lender") == address]
 
 
+# Reverse of KNOWN_SYMBOLS — lets --token take a human ticker ("USELESS")
+# instead of requiring the raw mint address every time.
+_SYMBOL_TO_MINT = {sym.upper(): mint for mint, sym in KNOWN_SYMBOLS.items()}
+
+
+def resolve_token_mint(token: str) -> str:
+    """--token accepts either a known ticker (case-insensitive) or a raw
+    mint address directly — anything not found in KNOWN_SYMBOLS is assumed
+    to already be a mint."""
+    return _SYMBOL_TO_MINT.get(token.upper(), token)
+
+
+def fetch_active_loans_for_token(collateral_mint: str) -> list[dict]:
+    """Platform-wide active loans backed by `collateral_mint`, regardless
+    of lender — the one mode in this script that looks beyond your own
+    wallets, for gauging book-wide risk on a specific collateral token
+    (e.g. every open USELESS-backed loan on the platform, not just yours).
+
+    De-duped by pubkey: a loan extended/rolled over mid-fetch can shift
+    position across pages and get returned twice by /loans/status/active's
+    pagination (confirmed live — same pubkey, identical fields, both pages).
+    Harmless for a display-only list, but would double-count this
+    function's book-wide summary totals if left in."""
+    loans = _common.fetch_all_pages(SESSION, API_BASE, "/loans/status/active", None, PAGE_SIZE)
+    matched = {}
+    for l in loans:
+        if _mint_of(l, "collateralMint", "collateral") == collateral_mint:
+            matched[l.get("pubkey")] = l
+    return list(matched.values())
+
+
 # ---------------------------------------------------------------------------
 # Row construction
 # ---------------------------------------------------------------------------
@@ -344,6 +385,8 @@ def row_from_offer(offer: dict) -> dict | None:
         "principal_usd": principal_raw / 10 ** USDC_DECIMALS,
         "collateral_raw": collateral_raw,
         "due": offer.get("expiredAt", ""),
+        "lender": offer.get("creator", ""),
+        "duration_secs": offer.get("duration") or 0,
     }
 
 
@@ -363,6 +406,8 @@ def row_from_loan(loan: dict) -> dict | None:
         "principal_usd": principal_raw / 10 ** USDC_DECIMALS,
         "collateral_raw": collateral_raw,
         "due": loan.get("expiredAt", ""),
+        "lender": loan.get("lender", ""),
+        "duration_secs": loan.get("duration") or 0,
     }
 
 
@@ -561,11 +606,101 @@ def process_address(address: str) -> list[dict]:
     return rows
 
 
+def process_token(token: str) -> list[dict]:
+    """Platform-wide: every open (active) loan backed by `token`'s
+    collateral, regardless of lender — unlike every other mode in this
+    script, NOT scoped to your own wallets. `token` can be a known ticker
+    (e.g. "USELESS") or a raw mint address."""
+    mint = resolve_token_mint(token)
+    log.info("Fetching active loans backed by %s (%s) platform-wide …", symbol_for(mint), mint)
+    loans = fetch_active_loans_for_token(mint)
+    log.info("  → %d active loan(s)", len(loans))
+
+    rows = []
+    for l in loans:
+        r = row_from_loan(l)
+        if r:
+            rows.append(r)
+    return rows
+
+
+def print_token_breakeven_table(rows: list[dict]) -> None:
+    """Loan-by-loan breakeven breakdown for a --token scan: every open loan
+    on this collateral platform-wide, with lender/duration/current
+    collateral value alongside the breakeven price and cushion, sorted by
+    least cushion first — then a book-wide summary (blended breakeven =
+    total principal / total collateral, plus the single most/least exposed
+    loan). Deliberately a plain per-loan table, not print_rows' wider
+    history/call-heuristic columns — those lean on a token's OWN price
+    history, which is a different question from "where does this specific
+    book of loans sit today"."""
+    if not rows:
+        log.info("No active loans found for this token.")
+        return
+
+    priced = [r for r in rows if r["price_now"] is not None]
+    unpriced = [r for r in rows if r["price_now"] is None]
+    priced.sort(key=lambda r: r["drop_pct_principal"])
+
+    log.info("")
+    col = "{:<46}{:<14}{:>10}{:>14}{:>20}{:>16}{:>14}{:>8}"
+    log.info(col.format(
+        "loan", "lender", "duration", "principal $", "collateral", "collateral $", "breakeven $", "drop%",
+    ))
+    log.info("-" * 142)
+    for r in priced:
+        duration_days = r["duration_secs"] / 86400 if r.get("duration_secs") else None
+        duration_str = f"{duration_days:.1f}d" if duration_days else "—"
+        lender = r.get("lender") or ""
+        lender_short = f"{lender[:6]}…{lender[-4:]}" if lender else "—"
+        collateral_str = f"{r['collateral_whole']:,.2f} {r['collateral_symbol']}"
+        log.info(col.format(
+            r["pubkey"], lender_short, duration_str, f"${r['principal_usd']:,.2f}",
+            collateral_str, f"${r['collateral_usd_now']:,.2f}",
+            f"${r['breakeven_principal']:.6g}", f"{r['drop_pct_principal']:.1f}%",
+        ))
+
+    if unpriced:
+        log.info("")
+        log.info("No live price available (skipped breakeven calc) for:")
+        for r in unpriced:
+            log.info("  principal $%s  (%s)", f"{r['principal_usd']:,.2f}", r["pubkey"])
+
+    if not priced:
+        return
+
+    total_principal = sum(r["principal_usd"] for r in priced)
+    total_collateral = sum(r["collateral_whole"] for r in priced)
+    blended_breakeven = total_principal / total_collateral if total_collateral else None
+    symbol = priced[0]["collateral_symbol"]
+
+    log.info("")
+    log.info("-" * 142)
+    log.info(
+        "TOTAL  %d loan(s)  principal $%s  collateral %s %s",
+        len(priced), f"{total_principal:,.2f}", f"{total_collateral:,.2f}", symbol,
+    )
+    if blended_breakeven is not None:
+        log.info("Blended (book-wide) breakeven price: $%.6g", blended_breakeven)
+        worst, best = priced[0], priced[-1]
+        log.info(
+            "Least cushion (most exposed) : $%.6g breakeven  (%s, drop %.1f%%)",
+            worst["breakeven_principal"], worst["pubkey"], worst["drop_pct_principal"],
+        )
+        log.info(
+            "Most cushion  (safest)       : $%.6g breakeven  (%s, drop %.1f%%)",
+            best["breakeven_principal"], best["pubkey"], best["drop_pct_principal"],
+        )
+    log.info("")
+    log.info("Sorted by least cushion first — platform-wide, not scoped to your own wallets.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--offer", default=None, help="A single offer or loan pubkey (auto-detected).")
     target.add_argument("--address", default=None, help="A wallet address — every live offer + active loan for it.")
+    target.add_argument("--token", default=None, help="A collateral ticker (e.g. USELESS) or mint address — platform-wide, loan-by-loan breakeven for EVERY open loan backed by it (lender, duration, current collateral value included), not just your own wallets.")
     parser.add_argument("--no-macro", action="store_true", help="Skip the equities/VIX/metals/oil/BTC macro snapshot.")
     args = parser.parse_args()
 
@@ -576,9 +711,11 @@ def main() -> None:
         rows = process_pubkey(args.offer)
     elif args.address:
         rows = process_address(args.address)
+    elif args.token:
+        rows = process_token(args.token)
     else:
         if not PORTFOLIO_WALLETS:
-            log.error("No --offer/--address given and OFFERBOOK_PORTFOLIO_WALLETS isn't set in .env.")
+            log.error("No --offer/--address/--token given and OFFERBOOK_PORTFOLIO_WALLETS isn't set in .env.")
             sys.exit(1)
         rows = []
         for w in PORTFOLIO_WALLETS:
@@ -597,7 +734,10 @@ def main() -> None:
         finalize_row(r, prices.get(r["collateral_mint"]), decimals.get(r["collateral_mint"]), history.get(r["collateral_mint"]))
         for r in rows
     ]
-    print_rows(finalized)
+    if args.token:
+        print_token_breakeven_table(finalized)
+    else:
+        print_rows(finalized)
 
 
 if __name__ == "__main__":

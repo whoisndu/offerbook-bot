@@ -9,12 +9,12 @@
       "last_value": 3.84459
     },
     "PAYEMS": {
-      "last_date": "2026-10-01",
-      "last_value": 165.0
+      "last_date": "2026-11-01",
+      "last_value": -6.0
     },
     "UNRATE": {
-      "last_date": "2026-10-01",
-      "last_value": 4.1
+      "last_date": "2026-11-01",
+      "last_value": 4.0
     },
     "GDPC1": {
       "last_date": "2026-07-01",
@@ -29,7 +29,7 @@
       "last_value": 0.21202
     },
     "DFEDTARU": {
-      "last_date": "2026-12-03",
+      "last_date": "2026-12-04",
       "last_value": 4.0
     },
     "CPILFESL": {

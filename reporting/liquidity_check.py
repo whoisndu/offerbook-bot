@@ -553,7 +553,70 @@ def compute_liquidity(offers: list[dict], principal_mint: str) -> list[dict]:
     return rows
 
 
-def print_report(rows: list[dict], principal_mint: str, collateral_mint: str) -> None:
+def compute_liquidity_by_duration(offers: list[dict], rows: list[dict]) -> list[dict]:
+    """Same naive-offered-vs-REAL-available split as compute_liquidity, but
+    bucketed by offer duration instead of by lender — "how much liquidity is
+    there for a 7d loan vs. a 1d loan", across every lender.
+
+    A lender's REAL available amount (already capped at their actual balance
+    in `rows`) isn't earmarked to any one of their offers — it's one pool of
+    capital backing potentially several differently-dated offers, and only
+    enough of it exists to fill some subset of them. There's no way to know
+    in advance which of a lender's offers would actually get filled, so each
+    lender's capped available amount is prorated across their durations by
+    each duration's share of that lender's naive offered total — e.g. a
+    lender offering 80% of their stated liquidity on 7d and 20% on 1d, but
+    only able to actually cover half of what they've offered, contributes
+    40% of their naive 7d amount and 10% of their naive 1d amount to the
+    real totals below. Lenders whose balance check failed (balance_raw is
+    None in `rows`) are excluded here too, same as the overall totals in
+    print_report.
+
+    Returns rows sorted by duration ascending."""
+    offered_by_lender_duration: dict[str, dict[int, int]] = {}
+    for o in offers:
+        creator = o.get("creator", "")
+        amount = o.get("remainingPrincipal", o.get("principalAmount", 0))
+        dur = round((o.get("duration") or 0) / 86400)
+        per_lender = offered_by_lender_duration.setdefault(creator, {})
+        per_lender[dur] = per_lender.get(dur, 0) + amount
+
+    offered_totals: dict[int, int] = {}
+    available_totals: dict[int, float] = {}
+    for r in rows:
+        if r["balance_raw"] is None:
+            continue
+        ratio = (r["available_raw"] / r["offered_raw"]) if r["offered_raw"] else 0.0
+        for dur, amt in offered_by_lender_duration.get(r["lender"], {}).items():
+            offered_totals[dur] = offered_totals.get(dur, 0) + amt
+            available_totals[dur] = available_totals.get(dur, 0.0) + amt * ratio
+
+    return sorted(
+        (
+            {"duration_days": dur, "offered_raw": offered_totals[dur], "available_raw": available_totals[dur]}
+            for dur in offered_totals
+        ),
+        key=lambda d: d["duration_days"],
+    )
+
+
+def print_duration_breakdown(breakdown: list[dict], principal_mint: str) -> None:
+    decimals = decimals_for(principal_mint)
+    scale = 10 ** decimals
+    sym = symbol_for(principal_mint)
+
+    log.info("")
+    log.info("Liquidity by duration:")
+    col = "{:<10}{:>18}{:>18}{:>10}"
+    log.info(col.format("duration", "offered", "REAL available", "% real"))
+    for d in breakdown:
+        offered = d["offered_raw"] / scale
+        available = d["available_raw"] / scale
+        pct = (available / offered * 100) if offered else 0.0
+        log.info(col.format(f"{d['duration_days']:.0f}d", f"{offered:,.2f} {sym}", f"{available:,.2f} {sym}", f"{pct:.1f}%"))
+
+
+def print_report(rows: list[dict], principal_mint: str, collateral_mint: str, duration_breakdown: list[dict]) -> None:
     decimals = decimals_for(principal_mint)
     scale = 10 ** decimals
     sym = symbol_for(principal_mint)
@@ -603,6 +666,8 @@ def print_report(rows: list[dict], principal_mint: str, collateral_mint: str) ->
             f"{total_offered - total_available:,.2f}", sym,
             (total_offered - total_available) / total_offered * 100 if total_offered else 0,
         )
+
+    print_duration_breakdown(duration_breakdown, principal_mint)
 
 
 def print_loan_history_report(loans: list[dict], principal_mint: str, collateral_mint: str, days_back: int) -> None:
@@ -794,7 +859,8 @@ def main() -> None:
         log.info("  → %d live offer(s) from %d unique lender(s)", len(offers), len({o.get("creator") for o in offers}))
         log.info("Checking each lender's actual wallet+escrow balance …")
         rows = compute_liquidity(offers, principal_mint)
-        print_report(rows, principal_mint, collateral_mint)
+        duration_breakdown = compute_liquidity_by_duration(offers, rows)
+        print_report(rows, principal_mint, collateral_mint, duration_breakdown)
 
     log.info("Fetching loan history for %s/%s …", symbol_for(principal_mint), symbol_for(collateral_mint))
     loans = fetch_loans_for_pair(principal_mint, collateral_mint)

@@ -10,5 +10,11 @@
     "expiredAt": "2026-07-30T08:32:08Z",
     "lender": "CxzmfgADE45SktN2uCwDjB2PSNg7qgTQm4GM1xtYK4er",
     "principal_usd": 9.99917340518372
+  },
+  "CUVWqx9mXozmjTbu6rzfsRXfvuJM4EAcNh265Zxvtccw": {
+    "borrower": "38tPWZKqCaYTMzegp8F6kQko3UepWXviGMNpG3Qs42UJ",
+    "expiredAt": "2026-12-08T18:00:29Z",
+    "lender": "9FYRrGVPX7UaTdDuEbh73saMSDZcHz3UcZHHxtrUsL96",
+    "principal_usd": 1197.4886793283263
   }
 }

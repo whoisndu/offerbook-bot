@@ -236,9 +236,10 @@ def fetch_macro_quote(symbol: str) -> dict | None:
         meta = resp.json()["chart"]["result"][0]["meta"]
         price = meta.get("regularMarketPrice")
         change_pct = meta.get("regularMarketChangePercent")
+        prev_close = meta.get("previousClose", meta.get("chartPreviousClose"))
         if price is None or change_pct is None:
             return None
-        return {"price": price, "change_pct": change_pct}
+        return {"price": price, "change_pct": change_pct, "prev_close": prev_close}
     except Exception:
         return None
 
@@ -247,7 +248,12 @@ def fetch_macro_snapshot() -> list[dict]:
     rows = []
     for symbol, label in MACRO_SYMBOLS:
         quote = fetch_macro_quote(symbol)
-        rows.append({"label": label, "price": quote["price"] if quote else None, "change_pct": quote["change_pct"] if quote else None})
+        rows.append({
+            "label": label,
+            "price": quote["price"] if quote else None,
+            "change_pct": quote["change_pct"] if quote else None,
+            "prev_close": quote["prev_close"] if quote else None,
+        })
     return rows
 
 
@@ -264,7 +270,10 @@ def print_macro_snapshot(rows: list[dict]) -> None:
             log.info("  %-14s —", r["label"])
             continue
         arrow = "▲" if r["change_pct"] > 0 else "▼" if r["change_pct"] < 0 else "—"
-        log.info("  {:<14}{:>14,.2f}  {}{:>6.2f}%".format(r["label"], r["price"], arrow, r["change_pct"]))
+        prev_close_str = f"{r['prev_close']:,.2f}" if r["prev_close"] is not None else "—"
+        log.info("  {:<14}{:>14,.2f}  {}{:>6.2f}%   last close {:>12}".format(
+            r["label"], r["price"], arrow, r["change_pct"], prev_close_str,
+        ))
 
     equities = [r["change_pct"] for r in known if r["label"] in ("S&P 500 fut", "Nasdaq fut", "Dow fut")]
     vix = next((r["change_pct"] for r in known if r["label"] == "VIX"), None)

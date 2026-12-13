@@ -1,4 +1,10 @@
 {
+  "39tN3EK5eGDh6FimcF9bpCLNuWDEyaEnqfrRg3Zru8wJ": {
+    "borrower": "CJ1gd8RAMfbrCqEGjU4yJ7K64N3ecAho1PCtuCviCc8W",
+    "expiredAt": "2026-12-12T21:48:27Z",
+    "lender": "Fn2JcG5HBad6SZBgn6kRBVTctwBKdSKd9sbL17So1D4P",
+    "principal_usd": 3133.492452151683
+  },
   "3iuoMtBUX7cpJi64KXBUckdz5rYmEMNhzbXDfk8cV6fZ": {
     "borrower": "CiprRnLjTYNUGbJ8NmEaTRDAtSp2w2GK3YwGET4THvfV",
     "expiredAt": "2026-10-02T08:57:58Z",

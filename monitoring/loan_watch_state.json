@@ -1,4 +1,10 @@
 {
+  "22K1EDDB6cvu3AAwKeGkgDS1QWSzUVPpzagifHpjMpJ7": {
+    "borrower": "3oEbnyYiuFCzPKEzNuSLGJxzNextqnZeGPQemhGEn2Bv",
+    "expiredAt": "2026-12-14T13:21:40Z",
+    "lender": "2j2XLeMUeG61uvTWDnQyewRTH3br6VmGaaw2GborTDnJ",
+    "principal_usd": 38.844048521922886
+  },
   "3iuoMtBUX7cpJi64KXBUckdz5rYmEMNhzbXDfk8cV6fZ": {
     "borrower": "CiprRnLjTYNUGbJ8NmEaTRDAtSp2w2GK3YwGET4THvfV",
     "expiredAt": "2026-10-02T08:57:58Z",
@@ -10,5 +16,11 @@
     "expiredAt": "2026-07-30T08:32:08Z",
     "lender": "CxzmfgADE45SktN2uCwDjB2PSNg7qgTQm4GM1xtYK4er",
     "principal_usd": 9.99917340518372
+  },
+  "CfwMbv4tCbV6oaJzy3p4pSfXQdngTPbft6HrCsBpPnVZ": {
+    "borrower": "3oEbnyYiuFCzPKEzNuSLGJxzNextqnZeGPQemhGEn2Bv",
+    "expiredAt": "2026-12-14T12:49:48Z",
+    "lender": "2j2XLeMUeG61uvTWDnQyewRTH3br6VmGaaw2GborTDnJ",
+    "principal_usd": 3.998561735866775
   }
 }

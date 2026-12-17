@@ -22,17 +22,5 @@
     "expiredAt": "2026-12-14T12:49:48Z",
     "lender": "2j2XLeMUeG61uvTWDnQyewRTH3br6VmGaaw2GborTDnJ",
     "principal_usd": 3.998561735866775
-  },
-  "Gue1q4ZDRGDXkRPmKwU79c3jMC84ZcJfCkor7tYDRnCa": {
-    "borrower": "CJ1gd8RAMfbrCqEGjU4yJ7K64N3ecAho1PCtuCviCc8W",
-    "expiredAt": "2026-12-17T13:39:10Z",
-    "lender": "9HjUbxvo5HetgfiJnc2cmPHT9aqZdBhXsgo9xAC65UvT",
-    "principal_usd": 618.9342537371275
-  },
-  "HX4GT7qqEaj6iNgwGGbGXGXrCyzvEcVdE46goohHCQEV": {
-    "borrower": "CJ1gd8RAMfbrCqEGjU4yJ7K64N3ecAho1PCtuCviCc8W",
-    "expiredAt": "2026-12-17T13:39:58Z",
-    "lender": "9HjUbxvo5HetgfiJnc2cmPHT9aqZdBhXsgo9xAC65UvT",
-    "principal_usd": 179.91712780310056
   }
 }

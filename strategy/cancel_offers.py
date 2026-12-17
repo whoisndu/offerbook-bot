@@ -34,6 +34,20 @@ Signing modes:
                    operate on whichever wallet's offers you're cleaning up.
   --private-key   Sign with OFFERBOOK_PRIVATE_KEY from .env (hot wallet).
 
+Collateral filtering (--collateral / --exclude-collateral, mutually
+exclusive): layers on top of whichever --days strategy is picked, same
+symbol-or-mint resolution every strategy/ script uses (curated table →
+allocation_config.yaml's comments → assumed-raw-mint). --collateral keeps
+ONLY offers on that collateral; --exclude-collateral keeps everything
+EXCEPT that collateral (e.g. "cancel everything except USELESS" ==
+--days all --exclude-collateral USELESS). If neither flag is given, you're
+prompted interactively (same as the strategy/account prompts above) —
+"no filter" is the default there, just press enter. On-chain orphan PDAs
+(see above) are always skipped when a collateral filter is active,
+regardless of --days — an orphan's collateral mint isn't decoded here, so
+there's no way to verify it belongs in a collateral-filtered cancel, and
+silently guessing wrong would mean cancelling (or sparing) the wrong offer.
+
 Usage:
   python cancel_offers.py                   # prompts for strategy AND which account, Ledger signing
   python cancel_offers.py --ledger-path "44'/501'/1'"  # skip the account prompt
@@ -41,6 +55,8 @@ Usage:
   python cancel_offers.py --days 7          # skip the strategy prompt, cancel 7-day offers
   python cancel_offers.py --days all        # skip the strategy prompt, cancel everything
   python cancel_offers.py --days expired    # skip the strategy prompt, cancel only offers past their expiredAt (any duration)
+  python cancel_offers.py --days all --collateral USELESS          # cancel ALL offers, but only on USELESS collateral
+  python cancel_offers.py --days all --exclude-collateral USELESS  # cancel ALL offers EXCEPT those on USELESS collateral
   python cancel_offers.py --withdraw        # also pull funds back to wallet
   python cancel_offers.py --yes             # skip the signing-mode confirmation prompt
   DRY_RUN=true python cancel_offers.py      # preview without submitting
@@ -60,6 +76,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+import base58
 import requests
 
 # Shared modules live in ../lib — see README's repo-layout note.
@@ -95,6 +112,55 @@ KNOWN_LEDGER_ACCOUNTS: dict[str, tuple[str, str]] = {
 BATCH_SIZE = 15   # offers per cancel tx -- tested against the live builder API at
                   # 955 bytes/tx (Solana's 1232-byte tx limit), ~23% headroom left
 PAGE_SIZE  = 100
+
+KNOWN_SYMBOLS = _common.KNOWN_SYMBOLS
+SYMBOL_TO_MINT = {sym.upper(): mint for mint, sym in KNOWN_SYMBOLS.items()}
+
+# strategy.py's allocation_config.yaml lists far more tokens (with symbols in
+# its own comments) than the curated KNOWN_SYMBOLS table — second-tier
+# symbol->mint lookup, same approach create_manual_offer.py/fixed_terms_offers.py use.
+ALLOCATION_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "allocation_config.yaml")
+_allocation_symbol_to_mint_cache: dict[str, str] | None = None
+
+
+def is_valid_pubkey(s: str) -> bool:
+    """A Solana pubkey base58-decodes to exactly 32 bytes."""
+    try:
+        return len(base58.b58decode(s)) == 32
+    except Exception:
+        return False
+
+
+def resolve_collateral_token(tok: str) -> str:
+    """
+    Resolve a symbol (e.g. "USELESS") or raw mint address to a mint address:
+      1. SYMBOL_TO_MINT (curated table) — fastest, most common.
+      2. allocation_config.yaml's own comments (scraped, same as
+         strategy.py's resolve_collateral_token) — covers the longer tail of
+         tokens configured there but not in the curated table.
+      3. Otherwise assumed to already be a raw mint address — validated as a
+         plausible base58 pubkey; exits with a clear error instead of
+         silently filtering against a malformed mint that would never match.
+    """
+    global _allocation_symbol_to_mint_cache
+    tok = tok.strip()
+    upper = tok.upper()
+    if upper in SYMBOL_TO_MINT:
+        return SYMBOL_TO_MINT[upper]
+
+    if _allocation_symbol_to_mint_cache is None:
+        _allocation_symbol_to_mint_cache = _common.build_symbol_to_mint_from_allocation_config(ALLOCATION_CONFIG_PATH)
+    if upper in _allocation_symbol_to_mint_cache:
+        return _allocation_symbol_to_mint_cache[upper]
+
+    if not is_valid_pubkey(tok):
+        log.error(
+            "%r isn't a known symbol or a valid mint address (checked the curated table and "
+            "allocation_config.yaml's comments). If it's a typo, fix it; otherwise pass the raw mint.",
+            tok,
+        )
+        sys.exit(1)
+    return tok
 
 # Duration in seconds for each strategy — used to filter offers by type.
 # "expired" has no duration of its own (it cuts across every duration) —
@@ -211,22 +277,92 @@ def prompt_ledger_path() -> str:
 # Strategy selection prompt
 # ---------------------------------------------------------------------------
 
-def prompt_strategy() -> str:
+def prompt_strategy() -> tuple[str, str | None, str | None]:
     """
-    Interactively ask which strategy to cancel.
-    Returns one of: '1', '3', '7', '15', 'all', 'expired'.
+    Interactively ask which offers to cancel. "only"/"except" sit right in
+    this same menu (not a separate followup question) since "cancel all
+    offers except USELESS" is one decision, not two — picking either
+    immediately asks which collateral, right here, and implies every
+    duration (strategy_key "all"; there's no standalone duration to combine
+    with a collateral choice made at this level — --days + --collateral/
+    --exclude-collateral together is still available non-interactively, see
+    module docstring).
+
+    Returns (strategy_key, collateral_tok, exclude_collateral_tok) — one of
+    '1'/'3'/'7'/'15'/'all'/'expired' for strategy_key; the latter two are
+    both None unless "only"/"except" was picked (at most one non-None), as
+    the raw symbol/mint string typed, NOT yet resolved to a mint
+    (resolve_collateral_token() happens once in main(), same as the
+    CLI-flag path, so every path goes through identical resolution).
     """
     print()
     print("Which offers do you want to cancel?")
     print()
     for key, label in STRATEGY_LABELS.items():
         print(f"  [{key:8s}]  {label}")
+    print(f"  [{'only':8s}]  ONLY a specific collateral  (every duration)")
+    print(f"  [{'except':8s}]  ALL offers EXCEPT a specific collateral  (every duration)")
     print()
     while True:
         choice = input("Choice: ").strip().lower()
         if choice in STRATEGIES:
-            return choice
-        print("  Please enter 1, 3, 7, 15, all, or expired")
+            return choice, None, None
+        if choice == "only":
+            tok = input("  Collateral symbol or mint to ONLY cancel: ").strip()
+            if tok:
+                return "all", tok, None
+            print("  Can't be blank")
+            continue
+        if choice == "except":
+            tok = input("  Collateral symbol or mint to EXCLUDE: ").strip()
+            if tok:
+                return "all", None, tok
+            print("  Can't be blank")
+            continue
+        print("  Please enter 1, 3, 7, 15, all, expired, only, or except")
+
+# ---------------------------------------------------------------------------
+# Collateral filter prompt
+# ---------------------------------------------------------------------------
+
+def prompt_collateral_filter() -> tuple[str | None, str | None]:
+    """
+    Interactively ask whether to additionally filter by collateral, on top
+    of whichever strategy was picked above. Only asked when neither
+    --collateral nor --exclude-collateral was given on the command line.
+    Unlike the strategy/account prompts, "no filter" is the default (just
+    press enter) — most cancel runs don't care about collateral at all, so
+    this shouldn't force an extra decision on the common path.
+
+    Returns (collateral, exclude_collateral) — at most one is non-None —
+    as the raw symbol/mint string the user typed, NOT yet resolved to a
+    mint (resolve_collateral_token() happens once in main(), same as the
+    CLI-flag path, so both paths go through identical resolution/validation).
+    """
+    print()
+    print("Filter by collateral? (optional — on top of the strategy above)")
+    print()
+    print("  [n]  No filter — cancel across all collateral  (default)")
+    print("  [o]  Only a specific collateral")
+    print("  [e]  Exclude a specific collateral")
+    print()
+    while True:
+        choice = input("Choice [n]: ").strip().lower()
+        if choice in ("", "n"):
+            return None, None
+        if choice == "o":
+            tok = input("  Collateral symbol or mint to ONLY cancel: ").strip()
+            if tok:
+                return tok, None
+            print("  Can't be blank")
+            continue
+        if choice == "e":
+            tok = input("  Collateral symbol or mint to EXCLUDE: ").strip()
+            if tok:
+                return None, tok
+            print("  Can't be blank")
+            continue
+        print("  Please enter n, o, or e")
 
 # ---------------------------------------------------------------------------
 # Fetch offers
@@ -453,6 +589,17 @@ def main() -> None:
         help="Ledger derivation path to cancel offers on (e.g. \"44'/501'/1'\"). "
              "Omit to be prompted interactively (Ledger mode only).",
     )
+    collateral_group = parser.add_mutually_exclusive_group()
+    collateral_group.add_argument(
+        "--collateral",
+        default=None,
+        help="Only cancel offers on this collateral (symbol e.g. USELESS, or raw mint address).",
+    )
+    collateral_group.add_argument(
+        "--exclude-collateral",
+        default=None,
+        help="Cancel all matching offers EXCEPT those on this collateral (symbol or raw mint address).",
+    )
     _common.add_signing_args(parser)
     args = parser.parse_args()
 
@@ -471,18 +618,55 @@ def main() -> None:
 
     confirm_signing_mode(skip_prompt=args.yes)
 
-    # Determine strategy
-    strategy_key = args.days if args.days else prompt_strategy()
+    # Determine strategy (+ possibly collateral filter, if "only"/"except"
+    # was picked right in that same interactive menu). --days on the CLI
+    # stays fully non-interactive here — respects --collateral/
+    # --exclude-collateral exactly as given (including "neither" = no
+    # filter), same as before this feature, so scripted/cron usage never
+    # gets an unexpected prompt.
+    if args.days:
+        strategy_key = args.days
+        collateral_tok, exclude_collateral_tok = args.collateral, args.exclude_collateral
+    else:
+        strategy_key, collateral_tok, exclude_collateral_tok = prompt_strategy()
+        if collateral_tok is None and exclude_collateral_tok is None:
+            # Plain duration picked ("1"/"3"/"7"/"15"/"all"/"expired"), not
+            # "only"/"except" — offer the optional secondary prompt so a
+            # duration + collateral combo is still reachable interactively
+            # (e.g. "7-day offers, but only USELESS"). "No filter" is the
+            # easy default there, just press enter.
+            collateral_tok, exclude_collateral_tok = prompt_collateral_filter()
+
     is_expired_mode = strategy_key == "expired"
     duration_filter = None if is_expired_mode else STRATEGIES[strategy_key]
     withdraw_mode   = "offerAmount" if args.withdraw else "none"
+    collateral_filter_mint = resolve_collateral_token(collateral_tok) if collateral_tok else None
+    exclude_collateral_mint = resolve_collateral_token(exclude_collateral_tok) if exclude_collateral_tok else None
+    collateral_filter_active = collateral_filter_mint is not None or exclude_collateral_mint is not None
 
     log.info("Strategy : %s", STRATEGY_LABELS[strategy_key])
+    if collateral_filter_mint:
+        log.info("Collateral : ONLY %s (%s)", collateral_tok, collateral_filter_mint)
+    elif exclude_collateral_mint:
+        log.info("Collateral : everything EXCEPT %s (%s)", exclude_collateral_tok, exclude_collateral_mint)
     log.info("Withdraw : %s", withdraw_mode)
     log.info("Dry run  : %s", DRY_RUN)
     log.info("Fetching open offers for %s …", WALLET_PUBKEY)
 
     offers = fetch_my_offers(duration_filter, expired_only=is_expired_mode)
+
+    if collateral_filter_active:
+        before = len(offers)
+
+        def _offer_collateral_mint(o: dict) -> str:
+            return o.get("collateralMint") or _common._mint_from_asset(o.get("collateral", {}))
+
+        if collateral_filter_mint:
+            offers = [o for o in offers if _offer_collateral_mint(o) == collateral_filter_mint]
+        else:
+            offers = [o for o in offers if _offer_collateral_mint(o) != exclude_collateral_mint]
+        log.info("Filtered to %d offer(s) by collateral  (%d before collateral filter)", len(offers), before)
+
     pubkeys = [o["pubkey"] for o in offers if o.get("pubkey")]
 
     # Also scan on-chain for underfunded/orphaned PDAs that the API won't list.
@@ -502,6 +686,15 @@ def main() -> None:
             log.info(
                 "Skipping %d on-chain orphan(s) — can't verify expiry without decoding account "
                 "data; run with --days all to clean those up too",
+                len(orphans),
+            )
+        elif collateral_filter_active:
+            # Same reasoning — an orphan's collateral mint isn't decoded here
+            # either, so there's no safe way to know whether it belongs in
+            # (or must be spared from) a collateral-filtered cancel.
+            log.info(
+                "Skipping %d on-chain orphan(s) — can't verify collateral without decoding "
+                "account data; run without --collateral/--exclude-collateral to clean those up too",
                 len(orphans),
             )
         elif duration_filter is None or not pubkeys:

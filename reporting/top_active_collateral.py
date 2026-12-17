@@ -29,6 +29,11 @@ category total could be one whale carrying all of it or 200 retail
 borrowers spread thin, and that changes how exposed the book is to any
 single default.
 
+Also prints the plain comma-separated symbol list on its own line after the
+table, same convention as top_defaulted_collateral.py — for scripting/
+paste-elsewhere use (symbols only there, no kind/$ labels, so the list
+stays a clean paste target).
+
 Read-only: never signs or submits anything.
 
 Usage:
@@ -215,6 +220,9 @@ def main() -> None:
         for borrower, b_usd in top_borrowers:
             share_pct = b_usd / usd * 100 if usd else 0.0
             log.info("    %-44s $%-14s (%.1f%%)", borrower, f"{b_usd:,.2f}", share_pct)
+
+    log.info("")
+    log.info(", ".join(symbol_for(key, is_nft_for[key]) for key, _ in ranked))
 
 
 if __name__ == "__main__":

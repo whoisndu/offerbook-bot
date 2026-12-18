@@ -391,6 +391,51 @@ def my_active_loans(loans: list[dict], wallets: list[str]) -> list[dict]:
     return [l for l in loans if l.get("_status") == "active" and l.get("lender") in wallet_set]
 
 
+# Lookahead windows for find_non_extendable_expiring() — hours.
+EXPIRY_WINDOWS_HOURS = (24, 48, 7 * 24)
+
+
+def find_non_extendable_expiring(loans: list[dict], window_hours: float, now: datetime | None = None) -> list[dict]:
+    """Platform-wide (any lender) active loans on this pair that mature
+    within `window_hours` AND have extendable=False — i.e. the borrower
+    can't quietly roll these over in place at maturity (no `extend_loan`
+    call available to them), so each one is a near-certain "back in the
+    market" event: either repaid-and-maybe-reborrowed or defaulted, not a
+    loan that silently renews without ever reopening the market the way an
+    extendable one might (same caveat apy_opportunity_scan.py's "poach
+    candidates" docs call out — this list is the subset of that signal
+    that's NOT hedged by an in-place rollover option, so the "back in the
+    market" read is as solid as this data gets).
+
+    `loans` is the already-fetched platform-wide loans-for-this-pair list
+    (see fetch_loans_for_pair) — no extra API call needed. Returns rows
+    sorted soonest-to-mature first."""
+    now = now or datetime.now(timezone.utc)
+    cutoff = now + timedelta(hours=window_hours)
+    rows = []
+    for l in loans:
+        if l.get("_status") != "active" or l.get("extendable", False):
+            continue
+        expired_at = l.get("expiredAt") or ""
+        try:
+            expires = datetime.fromisoformat(expired_at.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if not (now <= expires <= cutoff):
+            continue
+        meta = l.get("metadata") or {}
+        rows.append({
+            "pubkey": l.get("pubkey", ""),
+            "borrower": l.get("borrower", ""),
+            "lender": l.get("lender", ""),
+            "principal_usd": meta.get("startPrincipalAmountUsd") or 0.0,
+            "hours_until_expiry": (expires - now).total_seconds() / 3600,
+            "expired_at": expired_at,
+        })
+    rows.sort(key=lambda r: r["hours_until_expiry"])
+    return rows
+
+
 def recommend_reoffers(loans: list[dict], days_back: int, available_raw: int, n: int = REOFFER_TRANCHES) -> list[dict]:
     """`n` concrete tranches to re-post the instant `available_raw` (your
     locked principal on this pair, once it's released) is free to deploy
@@ -755,6 +800,45 @@ def print_loan_history_report(loans: list[dict], principal_mint: str, collateral
             log.info("  → No meaningful difference in APY paid between smallest and biggest loans in this window.")
 
 
+def print_non_extendable_expiring_report(loans: list[dict], principal_mint: str, collateral_mint: str) -> None:
+    """For each window in EXPIRY_WINDOWS_HOURS, every active loan on this
+    pair (any lender) maturing within that window with extendable=False —
+    borrowers who can't quietly roll over and are therefore near-certain to
+    need fresh capital. A $ sum per window gives a feel for how much demand
+    is about to resurface, to size/time a new offer to actually catch it."""
+    sym = symbol_for(principal_mint)
+
+    log.info("")
+    log.info("=" * 100)
+    log.info("EXPIRING SOON, NOT EXTENDABLE — %s/%s, platform-wide", sym, symbol_for(collateral_mint))
+    log.info("=" * 100)
+    log.info(
+        "Active loans maturing soon where the borrower has NO rollover option (extendable=False) — "
+        "each one is a near-certain \"back in the market\" event (repay-and-maybe-reborrow, or default), "
+        "not a loan that might just quietly renew in place. Good targets to time a fresh offer against."
+    )
+
+    col = "{:<10}{:<46}{:<46}{:>16}{:>10}"
+    for window_hours in EXPIRY_WINDOWS_HOURS:
+        label = f"{window_hours:.0f}h" if window_hours < 48 else f"{window_hours / 24:.0f}d"
+        rows = find_non_extendable_expiring(loans, window_hours)
+
+        log.info("")
+        log.info("Within %s:", label)
+        if not rows:
+            log.info("  None — nothing non-extendable matures in this window.")
+            continue
+
+        log.info(col.format("in", "borrower", "lender", f"principal {sym}", ""))
+        for r in rows:
+            log.info(col.format(
+                f"{r['hours_until_expiry']:.1f}h", r["borrower"], r["lender"],
+                f"${r['principal_usd']:,.2f}", "",
+            ))
+        total = sum(r["principal_usd"] for r in rows)
+        log.info("  → %d loan(s), total %s %s principal coming due non-extendable", len(rows), f"${total:,.2f}", sym)
+
+
 def print_reoffer_report(
     my_loans: list[dict], recs: list[dict], principal_mint: str, collateral_mint: str, days_back: int,
 ) -> None:
@@ -865,6 +949,7 @@ def main() -> None:
     log.info("Fetching loan history for %s/%s …", symbol_for(principal_mint), symbol_for(collateral_mint))
     loans = fetch_loans_for_pair(principal_mint, collateral_mint)
     print_loan_history_report(loans, principal_mint, collateral_mint, args.days_back)
+    print_non_extendable_expiring_report(loans, principal_mint, collateral_mint)
 
     if PORTFOLIO_WALLETS:
         mine = my_active_loans(loans, PORTFOLIO_WALLETS)

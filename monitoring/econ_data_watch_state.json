@@ -1,12 +1,12 @@
 {
   "series": {
     "PCEPILFE": {
-      "last_date": "2026-10-01",
-      "last_value": 3.26112
+      "last_date": "2026-11-01",
+      "last_value": 3.41308
     },
     "PCEPI": {
-      "last_date": "2026-10-01",
-      "last_value": 3.84459
+      "last_date": "2026-11-01",
+      "last_value": 3.75024
     },
     "PAYEMS": {
       "last_date": "2026-11-01",
@@ -18,7 +18,7 @@
     },
     "GDPC1": {
       "last_date": "2026-07-01",
-      "last_value": 4.28193
+      "last_value": 4.2508
     },
     "PPIACO": {
       "last_date": "2026-11-01",
@@ -29,7 +29,7 @@
       "last_value": 0.00601
     },
     "DFEDTARU": {
-      "last_date": "2026-12-22",
+      "last_date": "2026-12-23",
       "last_value": 4.25
     },
     "CPILFESL": {

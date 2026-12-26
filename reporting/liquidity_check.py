@@ -45,6 +45,18 @@ platform-wide, any lender):
   This section runs even if the pair currently has zero live offers — loan
   history still exists, and still tells you something, even when nobody's
   actively quoting right now.
+  - The platform's biggest borrowers on this pair (--top-borrowers, default
+    2, by all-time USD principal across every status) currently have how
+    much exposure open right now, broken down by WHICH lender it's open
+    with: loan count, average live LTV (recomputed from current market
+    prices, not the stale LTV at origination — same convention
+    portfolio_health.py's compute_live_ltv uses), average breakeven price
+    (principal-only vs. current collateral value — the price at which that
+    lender's collateral on these loans stops covering what's owed, same
+    "breakeven = principal, not principal+interest" convention
+    breakeven_check.py uses), and total USD principal currently out to that
+    lender from just these borrowers. Skipped if neither borrower has an
+    open loan on this pair right now.
 
 If OFFERBOOK_PORTFOLIO_WALLETS (.env, comma-separated — same var
 breakeven_check.py/portfolio_health.py read) is set, a final section shows
@@ -62,6 +74,7 @@ Usage:
   python liquidity_check.py --collateral <mint address>
   python liquidity_check.py --collateral USELESS --principal SOL
   python liquidity_check.py --collateral USELESS --days-back 30
+  python liquidity_check.py --collateral USELESS --top-borrowers 5
   python liquidity_check.py                                        # prompts for collateral
 
 Notes:
@@ -99,8 +112,12 @@ import offerbook_common as _common
 
 API_BASE = os.getenv("OFFERBOOK_API_BASE", "https://api.offerbook.jup.ag/api/v1")
 SOLANA_RPC = os.getenv("SOLANA_RPC", "https://api.mainnet-beta.solana.com")
+JUPITER_PRICE_API = "https://api.jup.ag/price/v3"
+JUPITER_API_KEY = os.getenv("JUPITER_API_KEY", "")
+DEXSCREENER_API = "https://api.dexscreener.com/latest/dex/tokens"
 PAGE_SIZE = 100
 DAYS_BACK_DEFAULT = 14  # lookback window for the size-vs-APY quartile breakdown
+TOP_BORROWERS_DEFAULT = 2  # how many of this pair's biggest-ever borrowers the open-loan-risk-by-lender section covers
 
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 USDC_DECIMALS = 6
@@ -216,6 +233,133 @@ def fetch_loans_for_pair(principal_mint: str, collateral_mint: str) -> list[dict
                 l["_status"] = status
                 loans.append(l)
     return loans
+
+
+def fetch_current_prices(mints: list[str]) -> dict[str, float]:
+    """{mint: current usd price per whole token} — one batched Jupiter
+    request, DexScreener per-mint fallback for whatever Jupiter doesn't
+    cover, same approach breakeven_check.py's fetch_current_prices_batched
+    uses. Decimals aren't fetched here since decimals_for() already covers
+    every mint this script deals with (falls back to 9, the common SPL
+    default, rather than None)."""
+    mints = [m for m in dict.fromkeys(mints) if m]
+    if not mints:
+        return {}
+    prices: dict[str, float] = {}
+    try:
+        headers = {"x-api-key": JUPITER_API_KEY} if JUPITER_API_KEY else {}
+        resp = SESSION.get(JUPITER_PRICE_API, params={"ids": ",".join(mints)}, headers=headers, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        prices = {mint: float(info["usdPrice"]) for mint, info in data.items() if info.get("usdPrice")}
+    except Exception as exc:
+        log.warning("Could not fetch batched Jupiter prices: %s", exc)
+
+    for mint in mints:
+        if mint in prices:
+            continue
+        try:
+            resp = SESSION.get(f"{DEXSCREENER_API}/{mint}", timeout=10)
+            if not resp.ok:
+                continue
+            pairs = [p for p in (resp.json().get("pairs") or []) if p.get("chainId") == "solana" and p.get("priceUsd")]
+            if not pairs:
+                continue
+            pairs.sort(key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0), reverse=True)
+            prices[mint] = float(pairs[0]["priceUsd"])
+        except Exception:
+            continue
+    return prices
+
+
+def top_borrowers_by_volume(loans: list[dict], n: int) -> list[tuple[str, float]]:
+    """The `n` borrowers with the highest total USD principal on this pair,
+    across every status (active/repaid/defaulted) — same "biggest borrower"
+    convention borrower_loan_timeline.py's find_largest_borrower uses,
+    generalized to the top N instead of just the single largest. Returns
+    [(borrower, total_usd)], descending."""
+    totals: dict[str, float] = {}
+    for l in loans:
+        b = l.get("borrower")
+        usd = (l.get("metadata") or {}).get("startPrincipalAmountUsd") or 0.0
+        totals[b] = totals.get(b, 0.0) + usd
+    return sorted(totals.items(), key=lambda kv: -kv[1])[:n]
+
+
+def open_loan_risk_by_lender(
+    loans: list[dict], borrowers: set[str], principal_mint: str, collateral_mint: str,
+) -> tuple[list[dict], list[dict]]:
+    """For `loans` (this pair, platform-wide) restricted to currently-active
+    loans owed by `borrowers`: (per-loan rows, per-lender summary rows).
+
+    Each per-loan row carries live LTV and a breakeven price, both
+    recomputed from CURRENT market prices (not the stale figures at
+    origination) against outstandingPrincipal/outstandingCollateral (falls
+    back to the original amounts — same convention print_reoffer_report
+    uses above for "what's actually still owed"):
+      - live LTV: current principal_usd / current collateral_usd.
+      - breakeven price: principal_usd / collateral (whole tokens) — the
+        collateral price at which its current value exactly equals
+        outstanding PRINCIPAL ONLY, not principal+interest, same
+        "breakeven = principal only" convention breakeven_check.py's
+        breakeven_principal uses (interest isn't debt the collateral has to
+        cover to avoid a rational default on principal alone).
+    Both are None for a loan if either side's live price isn't available.
+
+    Per-lender rows aggregate those borrowers' open loans by lender: loan
+    count, average live LTV, average breakeven price (both plain averages
+    across that lender's priceable loans, not size-weighted — each loan is
+    one unit of risk exposure here, not one unit of capital), and total USD
+    principal currently out to that lender from just these borrowers.
+    Sorted by average LTV descending — the lender with the riskiest average
+    exposure to these borrowers first."""
+    open_loans = [l for l in loans if l.get("_status") == "active" and l.get("borrower") in borrowers]
+    if not open_loans:
+        return [], []
+
+    prices = fetch_current_prices([m for m in (principal_mint, collateral_mint) if m != USDC_MINT])
+    p_decimals = decimals_for(principal_mint)
+    c_decimals = decimals_for(collateral_mint)
+    p_price = 1.0 if principal_mint == USDC_MINT else prices.get(principal_mint)
+    c_price = prices.get(collateral_mint) if collateral_mint != USDC_MINT else 1.0
+
+    loan_rows = []
+    for l in open_loans:
+        principal_raw = l.get("outstandingPrincipal", l.get("principalAmount", 0)) or 0
+        collateral_raw = l.get("outstandingCollateral", l.get("collateralAmount", 0)) or 0
+        principal_usd = collateral_usd = ltv = breakeven = None
+        if p_price is not None:
+            principal_usd = (principal_raw / 10 ** p_decimals) * p_price
+        if c_price is not None:
+            collateral_whole = collateral_raw / 10 ** c_decimals
+            collateral_usd = collateral_whole * c_price
+            if principal_usd is not None and collateral_whole:
+                breakeven = principal_usd / collateral_whole
+        if principal_usd is not None and collateral_usd:
+            ltv = principal_usd / collateral_usd
+        loan_rows.append({
+            "pubkey": l.get("pubkey", ""), "borrower": l.get("borrower", ""), "lender": l.get("lender", ""),
+            "principal_usd": principal_usd, "collateral_usd": collateral_usd,
+            "ltv": ltv, "breakeven": breakeven,
+        })
+
+    by_lender: dict[str, list[dict]] = {}
+    for r in loan_rows:
+        by_lender.setdefault(r["lender"], []).append(r)
+
+    lender_rows = []
+    for lender, rows in by_lender.items():
+        priced = [r for r in rows if r["ltv"] is not None]
+        bes = [r["breakeven"] for r in rows if r["breakeven"] is not None]
+        lender_rows.append({
+            "lender": lender,
+            "count": len(rows),
+            "avg_ltv": sum(r["ltv"] for r in priced) / len(priced) if priced else None,
+            "avg_breakeven": sum(bes) / len(bes) if bes else None,
+            "total_principal_usd": sum(r["principal_usd"] for r in rows if r["principal_usd"] is not None),
+        })
+    lender_rows.sort(key=lambda r: (r["avg_ltv"] is None, -(r["avg_ltv"] or 0)))
+    return loan_rows, lender_rows
 
 
 def biggest_loans_ever(loans: list[dict], top_n: int = 20) -> list[dict]:
@@ -800,6 +944,47 @@ def print_loan_history_report(loans: list[dict], principal_mint: str, collateral
             log.info("  → No meaningful difference in APY paid between smallest and biggest loans in this window.")
 
 
+def print_top_borrower_risk_report(
+    top_borrowers: list[tuple[str, float]], loan_rows: list[dict], lender_rows: list[dict],
+    principal_mint: str, collateral_mint: str,
+) -> None:
+    sym = symbol_for(principal_mint)
+
+    log.info("")
+    log.info("=" * 100)
+    log.info(
+        "TOP %d BORROWER%s' OPEN-LOAN RISK — %s/%s, grouped by lender",
+        len(top_borrowers), "" if len(top_borrowers) == 1 else "S", sym, symbol_for(collateral_mint),
+    )
+    log.info("=" * 100)
+    log.info("Biggest-ever borrowers on this pair (all-time USD principal, any status):")
+    for b, usd in top_borrowers:
+        log.info("  %s  $%s", b, f"{usd:,.2f}")
+
+    if not loan_rows:
+        log.info("")
+        log.info("None of them have an open (active) loan on this pair right now.")
+        return
+
+    log.info("")
+    log.info("%d open loan(s) across these borrowers, by lender:", len(loan_rows))
+    col = "{:<46}{:>8}{:>10}{:>14}{:>18}"
+    log.info(col.format("lender", "# loans", "avg LTV", "avg breakeven", "total loaned out"))
+    for r in lender_rows:
+        ltv_str = f"{r['avg_ltv'] * 100:.2f}%" if r["avg_ltv"] is not None else "n/a"
+        be_str = f"${r['avg_breakeven']:.4g}" if r["avg_breakeven"] is not None else "n/a"
+        log.info(col.format(r["lender"], r["count"], ltv_str, be_str, f"${r['total_principal_usd']:,.2f}"))
+
+    priced = [r for r in loan_rows if r["ltv"] is not None]
+    if priced:
+        overall_ltv = sum(r["ltv"] for r in priced) / len(priced)
+        log.info("")
+        log.info(
+            "Overall: avg LTV %.2f%% across %d priceable open loan(s) (of %d total).",
+            overall_ltv * 100, len(priced), len(loan_rows),
+        )
+
+
 def print_non_extendable_expiring_report(loans: list[dict], principal_mint: str, collateral_mint: str) -> None:
     """For each window in EXPIRY_WINDOWS_HOURS, every active loan on this
     pair (any lender) maturing within that window with extendable=False —
@@ -923,6 +1108,10 @@ def main() -> None:
         "--days-back", type=int, default=DAYS_BACK_DEFAULT,
         help=f"Lookback window in days for the size-vs-APY quartile breakdown (default {DAYS_BACK_DEFAULT}).",
     )
+    parser.add_argument(
+        "--top-borrowers", type=int, default=TOP_BORROWERS_DEFAULT,
+        help=f"How many of this pair's biggest-ever borrowers to check open-loan risk for, by lender (default {TOP_BORROWERS_DEFAULT}).",
+    )
     args = parser.parse_args()
 
     collateral_mint = resolve_token(args.collateral or prompt_for_collateral())
@@ -949,6 +1138,14 @@ def main() -> None:
     log.info("Fetching loan history for %s/%s …", symbol_for(principal_mint), symbol_for(collateral_mint))
     loans = fetch_loans_for_pair(principal_mint, collateral_mint)
     print_loan_history_report(loans, principal_mint, collateral_mint, args.days_back)
+
+    if args.top_borrowers > 0 and loans:
+        top_borrowers = top_borrowers_by_volume(loans, args.top_borrowers)
+        loan_rows, lender_rows = open_loan_risk_by_lender(
+            loans, {b for b, _ in top_borrowers}, principal_mint, collateral_mint,
+        )
+        print_top_borrower_risk_report(top_borrowers, loan_rows, lender_rows, principal_mint, collateral_mint)
+
     print_non_extendable_expiring_report(loans, principal_mint, collateral_mint)
 
     if PORTFOLIO_WALLETS:

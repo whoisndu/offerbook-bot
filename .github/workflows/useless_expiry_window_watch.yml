@@ -3,7 +3,7 @@ name: USELESS expiry-window watch
 on:
   schedule:
     # 23:00 UTC daily = 18:00 EST / 19:00 EDT the evening before the
-    # 03:00-06:00 ET window this report is about -- enough lead time to
+    # 01:00-07:00 ET window this report is about -- enough lead time to
     # actually act on a "yours" hit before that window arrives overnight.
     - cron: "0 23 * * *"
   workflow_dispatch: {}

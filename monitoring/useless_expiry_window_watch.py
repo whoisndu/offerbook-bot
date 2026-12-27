@@ -3,7 +3,7 @@ Offerbook USELESS Expiry-Window Watch
 ========================================
 Daily digest: of every currently-ACTIVE USDC-principal loan against USELESS
 collateral (platform-wide, any lender), which ones expire inside a given
-time-of-day window in US Eastern time (default 03:00-06:00 ET)?
+time-of-day window in US Eastern time (default 01:00-07:00 ET)?
 
 Matching is on time-of-day only, not a specific calendar date -- a loan
 expiring at 04:30 ET three weeks from now matches just as much as one
@@ -60,8 +60,8 @@ USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 USELESS_MINT = "Dz9mQ9NzkBcCsuGPFJ3r1bS4wgqKMHBPiVuniW8Mbonk"
 ET = ZoneInfo("America/New_York")
 
-WINDOW_START_HOUR_DEFAULT = 3  # inclusive, ET
-WINDOW_END_HOUR_DEFAULT = 6    # exclusive, ET
+WINDOW_START_HOUR_DEFAULT = 1  # inclusive, ET
+WINDOW_END_HOUR_DEFAULT = 7    # exclusive, ET
 
 PORTFOLIO_WALLETS = [w.strip() for w in os.getenv("OFFERBOOK_PORTFOLIO_WALLETS", "").split(",") if w.strip()]
 

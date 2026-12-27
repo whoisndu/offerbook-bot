@@ -1,0 +1,29 @@
+name: USELESS expiry-window watch
+
+on:
+  schedule:
+    # 23:00 UTC daily = 18:00 EST / 19:00 EDT the evening before the
+    # 03:00-06:00 ET window this report is about -- enough lead time to
+    # actually act on a "yours" hit before that window arrives overnight.
+    - cron: "0 23 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install requests python-dotenv
+
+      - name: Run USELESS expiry-window watch
+        env:
+          SMTP_FROM_EMAIL: ${{ secrets.SMTP_FROM_EMAIL }}
+          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
+          NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO }}
+          OFFERBOOK_PORTFOLIO_WALLETS: ${{ secrets.OFFERBOOK_PORTFOLIO_WALLETS }}
+        run: python3 monitoring/useless_expiry_window_watch.py

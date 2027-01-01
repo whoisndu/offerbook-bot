@@ -109,16 +109,20 @@ file — .env is gitignored, so this script stays safe to commit publicly
 even though it's your own wallets being reported on. Override with
 --wallets for a one-off check without touching .env.
 
-Emails the entire console report (same text, byte for byte) once the run
-finishes, so a scheduled/unattended run (see
+Emails the same content that's printed to console once the run finishes, so
+a scheduled/unattended run (see
 .github/workflows/portfolio_health_report.yml) is actually observable
-without SSHing in to read logs. Pass --no-email to skip this and just
-print to console. Requires SMTP_FROM_EMAIL / SMTP_APP_PASSWORD /
-NOTIFY_EMAIL_TO (same vars loan_watch_notify.py/competitor_timing_report.py
-use) — skipped with a warning if unset, same as those scripts. If the run
-raises partway through, whatever was logged up to that point is still
-emailed (with the traceback appended) before the exception propagates —
-an unattended run failing silently is worse than one that emails you why.
+without SSHing in to read logs — but reformatted for reading in an inbox
+rather than a terminal (see format_report_for_email): no per-line
+timestamp/log-level prefix, no bare "="-repeated divider lines — console
+output itself is completely unchanged, this only affects the emailed copy.
+Pass --no-email to skip emailing and just print to console. Requires
+SMTP_FROM_EMAIL / SMTP_APP_PASSWORD / NOTIFY_EMAIL_TO (same vars
+loan_watch_notify.py/competitor_timing_report.py use) — skipped with a
+warning if unset, same as those scripts. If the run raises partway through,
+whatever was logged up to that point is still emailed (with the traceback
+appended) before the exception propagates — an unattended run failing
+silently is worse than one that emails you why.
 
 Usage:
   python portfolio_health.py
@@ -135,6 +139,7 @@ import io
 import json
 import logging
 import os
+import re
 import smtplib
 import sys
 import time
@@ -1451,6 +1456,40 @@ def print_roi_summary(per_wallet: list[dict], total_net_pnl_usd: float, total_pn
 # Email
 # ---------------------------------------------------------------------------
 
+_LOG_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+(?:DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+")
+
+
+def format_report_for_email(raw_log: str) -> str:
+    """Turns the captured console log into something that reads like a
+    report instead of a terminal dump — same section titles, tables, and
+    numbers, just without the per-line timestamp/level prefix or the bare
+    100-'='-character divider lines (the title line right between a pair
+    of those is kept, so section headers still stand out on their own).
+    The console itself is untouched; this only runs on the copy that gets
+    emailed."""
+    lines = []
+    for raw_line in raw_log.splitlines():
+        line = _LOG_PREFIX_RE.sub("", raw_line)
+        stripped = line.strip()
+        if stripped and len(stripped) >= 20 and set(stripped) == {"="}:
+            continue
+        lines.append(line)
+
+    # Dropping those divider lines can leave 2-3 blank lines back to back
+    # (one from the divider itself, one from the log.info("") spacer that
+    # was already there) — collapse any run down to a single blank line.
+    cleaned: list[str] = []
+    prev_blank = False
+    for line in lines:
+        is_blank = line.strip() == ""
+        if is_blank and prev_blank:
+            continue
+        cleaned.append(line)
+        prev_blank = is_blank
+
+    return "\n".join(cleaned).strip() + "\n"
+
+
 def send_email(subject: str, body: str) -> None:
     """Same skip-with-a-warning-if-unset convention loan_watch_notify.py and
     competitor_timing_report.py use — never fails the whole run just
@@ -1513,8 +1552,11 @@ def main() -> None:
     finally:
         logging.getLogger().removeHandler(capture_handler)
         if not args.no_email:
-            subject = f"Offerbook portfolio health — {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
-            send_email(subject, log_capture.getvalue())
+            now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            subject = f"Offerbook portfolio health — {now_str}"
+            header = f"Offerbook Portfolio Health Report\n{now_str}\n"
+            body = header + "\n" + format_report_for_email(log_capture.getvalue())
+            send_email(subject, body)
 
 
 def _run(args: argparse.Namespace) -> None:

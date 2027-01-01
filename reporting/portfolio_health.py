@@ -109,22 +109,37 @@ file — .env is gitignored, so this script stays safe to commit publicly
 even though it's your own wallets being reported on. Override with
 --wallets for a one-off check without touching .env.
 
+Emails the entire console report (same text, byte for byte) once the run
+finishes, so a scheduled/unattended run (see
+.github/workflows/portfolio_health_report.yml) is actually observable
+without SSHing in to read logs. Pass --no-email to skip this and just
+print to console. Requires SMTP_FROM_EMAIL / SMTP_APP_PASSWORD /
+NOTIFY_EMAIL_TO (same vars loan_watch_notify.py/competitor_timing_report.py
+use) — skipped with a warning if unset, same as those scripts. If the run
+raises partway through, whatever was logged up to that point is still
+emailed (with the traceback appended) before the exception propagates —
+an unattended run failing silently is worse than one that emails you why.
+
 Usage:
   python portfolio_health.py
   python portfolio_health.py --wallets <addr1>,<addr2>
   python portfolio_health.py --risk-ltv 0.80 --expiry-hours 24
   python portfolio_health.py --no-calendar-sync
+  python portfolio_health.py --no-email
   python portfolio_health.py --reset-capital-baseline   # lock in today's net deposited as the ROI baseline
 """
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import logging
 import os
+import smtplib
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from email.mime.text import MIMEText
 
 import requests
 from dotenv import load_dotenv
@@ -194,6 +209,10 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 log = logging.getLogger("portfolio_health")
+
+SMTP_FROM_EMAIL = os.getenv("SMTP_FROM_EMAIL")
+SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD")
+NOTIFY_EMAIL_TO = os.getenv("NOTIFY_EMAIL_TO")
 
 SESSION = requests.Session()
 
@@ -1429,6 +1448,26 @@ def print_roi_summary(per_wallet: list[dict], total_net_pnl_usd: float, total_pn
     log.info("=" * 100)
 
 # ---------------------------------------------------------------------------
+# Email
+# ---------------------------------------------------------------------------
+
+def send_email(subject: str, body: str) -> None:
+    """Same skip-with-a-warning-if-unset convention loan_watch_notify.py and
+    competitor_timing_report.py use — never fails the whole run just
+    because email isn't configured."""
+    if not (SMTP_FROM_EMAIL and SMTP_APP_PASSWORD and NOTIFY_EMAIL_TO):
+        log.warning("SMTP env vars not set — skipping email: %s", subject)
+        return
+    msg = MIMEText(body)
+    msg["Subject"] = subject
+    msg["From"] = SMTP_FROM_EMAIL
+    msg["To"] = NOTIFY_EMAIL_TO
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+        server.login(SMTP_FROM_EMAIL, SMTP_APP_PASSWORD)
+        server.send_message(msg)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1452,8 +1491,33 @@ def main() -> None:
              "in invested capital (new deposits still count). Re-run any time to re-anchor, e.g. "
              "right after a withdrawal you actually DO want to count as pulling capital out.",
     )
+    parser.add_argument(
+        "--no-email", action="store_true",
+        help="Console output only — skip emailing the report.",
+    )
     args = parser.parse_args()
 
+    # Mirrors everything logged below into an in-memory buffer so the exact
+    # console report can be emailed once the run finishes (or, in the
+    # finally block, even if it crashes partway through) — see module
+    # docstring for why.
+    log_capture = io.StringIO()
+    capture_handler = logging.StreamHandler(log_capture)
+    capture_handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    logging.getLogger().addHandler(capture_handler)
+    try:
+        _run(args)
+    except Exception:
+        log.exception("portfolio_health run failed")
+        raise
+    finally:
+        logging.getLogger().removeHandler(capture_handler)
+        if not args.no_email:
+            subject = f"Offerbook portfolio health — {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+            send_email(subject, log_capture.getvalue())
+
+
+def _run(args: argparse.Namespace) -> None:
     raw_wallets = args.wallets or os.getenv("OFFERBOOK_PORTFOLIO_WALLETS", "")
     wallets = [w.strip() for w in raw_wallets.split(",") if w.strip()]
     if not wallets:

@@ -22,7 +22,24 @@ ONE-TIME SETUP (you do this once — nothing here can do it for you):
      again unless you revoke access.
 
 Override default file locations via GOOGLE_CALENDAR_CREDENTIALS_PATH /
-GOOGLE_CALENDAR_TOKEN_PATH.
+GOOGLE_CALENDAR_TOKEN_PATH — e.g. in CI (see
+.github/workflows/portfolio_health_report.yml), where both files are written
+from encrypted secrets to a runner-temp path before pointing these vars at
+them, rather than ever committing either file to the repo.
+
+RUNNING UNATTENDED (CI): the refresh token cached in
+google_calendar_token.json is reused silently, no browser needed, as long
+as it's still valid — EXCEPT Google hard-expires refresh tokens after 7
+days for any OAuth consent screen still in "Testing" publishing status,
+regardless of how often it's used. When that happens there's no browser to
+re-auth with in CI, so _get_credentials() raises a clear error instead of
+hanging (CI=true, which GitHub Actions sets on every job, is the signal).
+Fix: APIs & Services → OAuth consent screen → Publish App ("In production")
+on the same Cloud project — removes the 7-day cap entirely (no Google
+review needed for a non-restricted scope like calendar.events at low
+volume). Without doing that, this will work for up to 7 days at a time and
+then need a fresh local interactive auth + a secret update, even though it
+runs daily.
 """
 from __future__ import annotations
 
@@ -74,6 +91,22 @@ def _get_credentials() -> Credentials:
                 raise RuntimeError(
                     f"No Google OAuth client credentials found at {CREDENTIALS_PATH}. "
                     "See this module's docstring for one-time setup steps."
+                )
+            # flow.run_local_server() below opens a browser and blocks forever
+            # waiting for a redirect that will never arrive on a CI runner —
+            # GitHub Actions sets CI=true on every job, so that's the signal
+            # used to fail fast with a clear error instead of hanging the
+            # whole workflow. Most likely cause in CI specifically: Google's
+            # hard 7-day refresh-token expiry for OAuth consent screens still
+            # in "Testing" publishing status (see module docstring) — move
+            # the consent screen to "In production" to remove that cap, or
+            # re-run the interactive flow locally and update whichever secret
+            # feeds GOOGLE_CALENDAR_TOKEN_PATH in the workflow.
+            if os.getenv("CI"):
+                raise RuntimeError(
+                    "Refresh token is missing/dead and CI=true — no browser available here to "
+                    "run the interactive OAuth flow. Re-authenticate locally and update the "
+                    "token secret/file this environment reads, then re-run."
                 )
             flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_PATH, SCOPES)
             creds = flow.run_local_server(port=0)
